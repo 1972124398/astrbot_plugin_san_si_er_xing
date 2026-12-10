@@ -311,6 +311,7 @@ async def test_quality_review_and_group_decision(m):
     assert "第一句" in calls["aux"][0]["prompt"] and "补充一句" in calls["aux"][0]["prompt"]
     assert "recent_dialogue" not in calls["aux"][0]["prompt"]
     assert "此前一轮" not in calls["aux"][0]["prompt"]
+    assert "此前一轮" in calls["main"][0]["prompt"]
     assert "辅助模型参考" in note
 
     async def choose(**kwargs):
@@ -319,12 +320,28 @@ async def test_quality_review_and_group_decision(m):
 
     context.decision = types.SimpleNamespace(choose=choose)
     plugin.config["group_decision_provider_id"] = "judge-id"
+    previous = FakeEvent(text="刚才这个笑话是谁讲的？")
+    await plugin.decide_group_reply(previous)
     event = FakeEvent(wake=False)
     event.is_at_or_wake_command = False
     await plugin.decide_group_reply(event)
     assert event.is_at_or_wake_command and not event.call_llm
     assert len(calls["decision"]) == 1
+    context.get_registered_star = lambda name: types.SimpleNamespace(
+        activated=True,
+        star_cls=types.SimpleNamespace(
+            config={}, companion_snapshot=lambda origin: {"current_game": {"phase": "playing"}}
+        ),
+    )
+    decision_times = plugin._group_decisions.copy()
+    plugin._group_decisions.clear()
+    during_game = FakeEvent(wake=False, text="这回合怎么走")
+    await plugin.decide_group_reply(during_game)
+    assert not during_game.is_at_or_wake_command and len(calls["decision"]) == 1
+    context.get_registered_star = lambda name: None
+    plugin._group_decisions.update(decision_times)
     assert calls["decision"][0]["state"]["recent_message"] == "hello"
+    assert calls["decision"][0]["state"]["nearby_group_messages"][0]["text"] == previous.get_message_str()
 
     cached_event = FakeEvent(wake=False)
     cached_event._sender = "another-user"
@@ -345,35 +362,47 @@ async def test_quality_review_and_group_decision(m):
 
 async def test_followup_during_quality_review(m):
     entered = asyncio.Event()
-    finish = asyncio.Event()
+    cancelled = asyncio.Event()
     plugin = m.SanSiErXingPlugin(
         None, {"enable_thinking": False, "min_wait": 0.01, "max_wait": 0.01}
     )
     leader = FakeEvent(text="第一句")
 
     async def review(_event, window):
-        assert len(window.all_messages()) == 1
-        entered.set()
-        await finish.wait()
-        return "只看过第一句的意见"
+        if window.review_attempts == 1:
+            assert len(window.all_messages()) == 1
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        assert len(window.all_messages()) == 2
+        return "把纠正后的意思接好"
 
     plugin._quality_note = review
     task = asyncio.create_task(plugin.hold_window(leader))
     try:
         await asyncio.wait_for(entered.wait(), 1)
-        await plugin.collect_followup(FakeEvent(text="补充一句"))
-        finish.set()
+        followup = FakeEvent(text="补充一句")
+        at = sys.modules["astrbot.api.message_components"].At()
+        at.qq, at.name = "other", "小蓝"
+        followup.get_messages = lambda: [at]
+        await plugin.collect_followup(followup)
         await asyncio.wait_for(task, 1)
+        assert cancelled.is_set()
         req = request("第一句")
         await plugin.merge_tail(leader, req)
         assert "补充一句" in req.prompt
-        assert not req.extra_user_content_parts
+        review_text = req.extra_user_content_parts[0].text
+        assert "把纠正后的意思接好" in review_text and "只看过" not in review_text
+        packet = leader.get_extra(m.MERGED_DIALOGUE)
+        assert packet["text"] == "第一句\n补充一句"
+        assert packet["messages"][-1]["mentions"] == ({"id": "other", "name": "小蓝"},)
     finally:
-        finish.set()
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    print("follow-up during review keeps merged input and drops stale advice OK")
+    print("follow-up during review refreshes advice and publishes clean input OK")
 
 
 def test_stale_reply_discard(m):

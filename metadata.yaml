@@ -2,7 +2,7 @@ name: astrbot_plugin_san_si_er_xing
 display_name: 三思而行
 short_desc: 合并连发消息，通过主模型复盘、并行辅助模型和群聊决策提升回复质量
 desc: 三思而行用于替代 astrbot_plugin_reply_merge，合并连续消息，支持回复前多轮主模型复盘、并行辅助模型建议，以及由决策模型判断群聊消息是否值得接话。
-version: 1.0.0
+version: 1.1.0
 author: Ye1xiaotian
 repo: https://github.com/1972124398/astrbot_plugin_san_si_er_xing
 tags:

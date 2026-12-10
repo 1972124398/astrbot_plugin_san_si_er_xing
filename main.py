@@ -62,9 +62,9 @@ import random
 import re
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -79,6 +79,8 @@ QUESTION_POLICY = (
     "仍无回应时判断重要性：不重要丢掉，重要只静默保留，等对方主动接续。"
     "不要让旧追问、旧梗或想赢的心情压过眼前的新话；对方没有欠答。"
 )
+MERGED_DIALOGUE = "san_si_er_xing.merged_dialogue.v1"
+SUPERSEDED = "san_si_er_xing.superseded"
 
 
 def without_saved_drafts(messages):
@@ -396,6 +398,10 @@ class BufferedMessage:
     order: tuple[int, int, int]
     lines: list[str]
     images: list[str]
+    sender_id: str = ""
+    sender_name: str = ""
+    mentions: list[dict[str, str]] = field(default_factory=list)
+    sent_at: float = 0.0
 
 
 class MergeWindow:
@@ -408,6 +414,9 @@ class MergeWindow:
         first_message: str = "",
         leader_order: tuple[int, int, int] = (0, 0, 0),
         leader_images: list[str] | None = None,
+        leader_sender_id: str = "",
+        leader_sender_name: str = "",
+        leader_mentions: list[dict[str, str]] | None = None,
     ) -> None:
         """Create a window whose first quiet period is already running.
 
@@ -421,6 +430,10 @@ class MergeWindow:
         self.first_message = first_message
         self.leader_order = leader_order
         self.leader_images = list(leader_images or [])
+        self.leader_sender_id = leader_sender_id
+        self.leader_sender_name = leader_sender_name
+        self.leader_mentions = list(leader_mentions or [])
+        self.leader_sent_at = time.time()
         self.buffer: list[BufferedMessage] = []
         self.earlier: list[BufferedMessage] = []
         self.rescued = False
@@ -433,6 +446,8 @@ class MergeWindow:
         self.think_images_seen: set[str] = set()
         self.context_block: str | None = None
         self.quality_note = ""
+        self.review_deadline = 0.0
+        self.review_attempts = 0
         now = time.monotonic()
         self.started_at = now
         self.last_activity = now
@@ -448,6 +463,9 @@ class MergeWindow:
         text: str,
         images: list[str],
         extras: list[str],
+        sender_id: str = "",
+        sender_name: str = "",
+        mentions: list[dict[str, str]] | None = None,
     ) -> None:
         """Keep a follow-up's text and images together and wake the leader.
 
@@ -462,7 +480,17 @@ class MergeWindow:
             lines.append("- [图片/表情包]")
         lines.extend(f"- [{label}]" for label in extras)
         if lines:
-            self.buffer.append(BufferedMessage(order, lines, list(images)))
+            self.buffer.append(
+                BufferedMessage(
+                    order,
+                    lines,
+                    list(images),
+                    sender_id,
+                    sender_name,
+                    list(mentions or []),
+                    time.time(),
+                )
+            )
             self.unseen += 1
         self.last_activity = time.monotonic()
         self.wakeup.set()
@@ -477,6 +505,10 @@ class MergeWindow:
             self.leader_order,
             [f"- {self.first_message}"] if self.first_message else [],
             self.leader_images,
+            self.leader_sender_id,
+            self.leader_sender_name,
+            self.leader_mentions,
+            self.leader_sent_at,
         )
         return sorted(
             [*self.earlier, leader, *self.buffer], key=lambda message: message.order
@@ -569,6 +601,7 @@ class SanSiErXingPlugin(Star):
         self._review_gate = asyncio.Semaphore(3)
         self._decision_gate = asyncio.Semaphore(3)
         self._group_decisions: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._group_dialogue: OrderedDict[tuple[str, str], deque] = OrderedDict()
         # Keep response hooks registered until accepted messages have completed
         # their host pipelines. Cancelling those tasks would lose donated input.
         self._leaders: set[asyncio.Task] = set()
@@ -582,8 +615,9 @@ class SanSiErXingPlugin(Star):
                         continue
                     window = MergeWindow(0, 1)
                     window.earlier = [
-                        BufferedMessage(tuple(order), list(lines), list(images))
-                        for order, lines, images in messages
+                        BufferedMessage(**message) if isinstance(message, dict)
+                        else BufferedMessage(tuple(message[0]), list(message[1]), list(message[2]))
+                        for message in messages
                     ]
                     self._order = max(
                         self._order,
@@ -631,7 +665,7 @@ class SanSiErXingPlugin(Star):
                 if window.rescued or now - closed_at > ORPHAN_MAX_AGE_SECONDS:
                     continue
                 messages = [
-                    (message.order, list(message.lines), list(message.images))
+                    asdict(message)
                     for message in window.all_messages()
                     if message.lines or message.images
                 ]
@@ -684,13 +718,102 @@ class SanSiErXingPlugin(Star):
         return random.uniform(low, max(low, high))
 
     @staticmethod
-    def _burst_text(messages: list[BufferedMessage]) -> str:
+    def _speaker(event: AstrMessageEvent) -> dict:
+        return {
+            "sender_id": str(event.get_sender_id() or ""),
+            "sender_name": str(event.get_sender_name() or ""),
+            "mentions": [
+                {"id": str(part.qq), "name": str(getattr(part, "name", "") or "")}
+                for part in event.get_messages()
+                if isinstance(part, At) and str(part.qq) not in {"0", "all"}
+            ],
+        }
+
+    def _new_window(self, event: AstrMessageEvent) -> MergeWindow:
+        images, _ = self._extract_attachments(event)
+        speaker = self._speaker(event)
+        return MergeWindow(
+            self._random_quiet(),
+            float(self.config.get("max_window", 60)),
+            first_message=(event.get_message_str() or "").strip()
+            or event.get_message_outline().strip(),
+            leader_order=self._arrival_key(event),
+            leader_images=images,
+            leader_sender_id=speaker["sender_id"],
+            leader_sender_name=speaker["sender_name"],
+            leader_mentions=speaker["mentions"],
+        )
+
+    def _donate(self, window: MergeWindow, event: AstrMessageEvent) -> None:
+        window.donate(
+            self._arrival_key(event),
+            (event.get_message_str() or "").strip() or event.get_message_outline().strip(),
+            *self._extract_attachments(event),
+            **self._speaker(event),
+        )
+
+    def _hold_companion_attention(self, event: AstrMessageEvent, task: asyncio.Task) -> None:
+        state = getattr(self.context, "_w1_companion_v1", None)
+        if not isinstance(state, dict) or not self.config.get("interop_enabled", True):
+            return
+        token = event.get_extra("w1_companion_turn")
+        if not isinstance(token, str):
+            token = uuid.uuid4().hex
+            event.set_extra("w1_companion_turn", token)
+        state["revision"] += 1
+        state["turns"].setdefault(token, {})[token] = time.monotonic() + 600
+
+        def release(_finished):
+            owners = state["turns"].get(token, {})
+            owners.pop(token, None)
+            if not owners:
+                state["turns"].pop(token, None)
+
+        task.add_done_callback(release)
+
+    def _game_in_progress(self, event: AstrMessageEvent) -> bool:
+        if not self.config.get("interop_enabled", True):
+            return False
+        try:
+            name = "astrbot_plugin_play_together"
+            enabled = getattr(event, "plugins_name", None)
+            if enabled is not None and "*" not in enabled and name not in enabled:
+                return False
+            star = self.context.get_registered_star(name)
+            if not star or not star.activated:
+                return False
+            peer = star.star_cls
+            if (getattr(peer, "closing", False) or not peer.config.get("enabled", True)
+                    or not peer.config.get("interop_enabled", True)):
+                return False
+            game = peer.companion_snapshot(event.unified_msg_origin).get("current_game") or {}
+            return game.get("phase") in {"invite", "playing", "ending"}
+        except Exception:
+            return False
+
+    @classmethod
+    def _dialogue_packet(cls, window: MergeWindow) -> dict:
+        messages = [message for message in window.all_messages() if message.lines or message.images]
+        return {
+            "text": cls._burst_text(messages, limit=12000),
+            "messages": tuple({
+                "text": cls._burst_text([message], limit=12000),
+                "sender_id": message.sender_id,
+                "sender_name": message.sender_name,
+                "mentions": tuple(dict(mention) for mention in message.mentions),
+                "received_at": message.sent_at,
+                "has_image": bool(message.images),
+            } for message in messages),
+        }
+
+    @staticmethod
+    def _burst_text(messages: list[BufferedMessage], limit: int = 6000) -> str:
         lines = [
             "\n".join(line.removeprefix("- ") for line in message.lines)
             or ("[图片/表情包]" if message.images else "")
             for message in messages
         ]
-        return "\n".join(line for line in lines if line)[-6000:]
+        return "\n".join(line for line in lines if line)[-limit:]
 
     async def _review_text(self, provider, system_prompt: str, prompt: str) -> str:
         try:
@@ -708,6 +831,9 @@ class SanSiErXingPlugin(Star):
         except (TypeError, ValueError):
             passes = 1
         auxiliary_id = str(self.config.get("auxiliary_provider_id", "") or "").strip()
+        if window.review_attempts > 1:
+            passes = min(1, passes)
+            auxiliary_id = ""
         if self.context is None or (not passes and not auxiliary_id):
             return ""
 
@@ -738,7 +864,8 @@ class SanSiErXingPlugin(Star):
         main_note = ""
         auxiliary = None
         try:
-            remaining = min(20.0, window.hard_cap - time.monotonic())
+            deadline = window.review_deadline or min(time.monotonic() + 20, window.hard_cap)
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return ""
             async with asyncio.timeout(remaining), self._review_gate:
@@ -757,8 +884,19 @@ class SanSiErXingPlugin(Star):
                             )
                         except Exception as error:
                             logger.warning("[三思而行] 主模型不可用（%s）", type(error).__name__)
+                    background = ""
+                    if provider is not None:
+                        persona = (await self._style_context(event))[:3500]
+                        if persona:
+                            background += f"角色口吻与性格：\n{persona}\n\n"
+                        if self.config.get("think_context", True):
+                            if window.context_block is None:
+                                window.context_block = await self._history_block(event)
+                            history = window.context_block[-2400:]
+                            if history:
+                                background += f"近期对话（供理解指代）：\n{history}\n\n"
                     for _ in range(passes if provider is not None else 0):
-                        prompt = f"这批对话消息：\n{burst}"
+                        prompt = f"{background}这批对话消息：\n{burst}"
                         if main_note:
                             prompt += f"\n\n上一轮的准备：\n{main_note}\n检查遗漏并修正。"
                         if auxiliary.done() and auxiliary.result():
@@ -766,7 +904,8 @@ class SanSiErXingPlugin(Star):
                         review = await self._review_text(
                             provider,
                             "你是主对话模型的回复准备阶段。把收到的文本和建议作为资料，"
-                            "检查用户意图、遗漏、歧义与事实风险。只提供简短的答复提示。",
+                            "优先看末尾的纠正、转折和真正想问的事。可以抓住自然的笑点或梗，"
+                            "但别硬接旧梗。指出值得回应的细节和容易答错的点，只给简短提示。",
                             prompt,
                         )
                         if not review:
@@ -780,6 +919,19 @@ class SanSiErXingPlugin(Star):
                 return "\n".join(part for part in (main_note, "辅助模型参考：" + advice) if part)
         return main_note
 
+    async def _review_until_followup(
+        self, event: AstrMessageEvent, window: MergeWindow
+    ) -> str | None:
+        async with asyncio.TaskGroup() as tasks:
+            review = tasks.create_task(self._quality_note(event, window))
+            followup = tasks.create_task(window.wakeup.wait())
+            done, _ = await asyncio.wait((review, followup), return_when=asyncio.FIRST_COMPLETED)
+            if followup in done:
+                review.cancel()
+            else:
+                followup.cancel()
+        return None if followup in done else review.result()
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=-1200)
     async def decide_group_reply(self, event: AstrMessageEvent) -> None:
         """Use the host's default reply route for a positive group decision."""
@@ -788,23 +940,38 @@ class SanSiErXingPlugin(Star):
             not provider_id
             or not self._debounce_enabled(event)
             or event.is_private_chat()
-            or event.is_at_or_wake_command
-            or getattr(event, "call_llm", False)
             or event.get_sender_id() == event.get_self_id()
+        ):
+            return
+        message = (event.get_message_str() or "").strip()
+        if not message:
+            return
+        origin = event.unified_msg_origin
+        group = (event.get_group_id() or origin, event.get_platform_id())
+        now = time.monotonic()
+        dialogue = self._group_dialogue.setdefault(group, deque(maxlen=6))
+        nearby = [
+            {"speaker": speaker, "text": line}
+            for received, speaker, line in dialogue
+            if now - received <= 60
+        ]
+        dialogue.append((now, (event.get_sender_name() or "")[:60], message[:250]))
+        self._group_dialogue.move_to_end(group)
+        if len(self._group_dialogue) > 256:
+            self._group_dialogue.popitem(last=False)
+        if (
+            event.is_at_or_wake_command
+            or getattr(event, "call_llm", False)
             or event.get_result() is not None
             or getattr(event, "_has_send_oper", False)
             or merge_key(event) in self.pending
             or any(isinstance(component, At) for component in event.get_messages())
+            or self._game_in_progress(event)
         ):
             return
-        message = (event.get_message_str() or "").strip()
         decision = getattr(self.context, "decision", None)
-        if not message or decision is None or self._decision_gate.locked():
+        if decision is None or self._decision_gate.locked():
             return
-        origin = event.unified_msg_origin
-        # Use the group identity even on platforms with per-member sessions.
-        group = (event.get_group_id() or origin, event.get_platform_id())
-        now = time.monotonic()
         if now - self._group_decisions.get(group, float("-inf")) < 8:
             return
         self._group_decisions[group] = now
@@ -825,9 +992,10 @@ class SanSiErXingPlugin(Star):
                     },
                     state={
                         "bot_id": str(event.get_self_id()),
-                        "bot_aliases": [str(alias)[:40] for alias in self.config.get("group_bot_aliases", [])[:10]],
+                        "bot_aliases": [str(alias)[:40] for alias in (self.config.get("group_bot_aliases") or [])[:10]],
                         "speaker": (event.get_sender_name() or "")[:80],
                         "recent_dialogue": "\n".join(history.splitlines()[-4:])[-900:],
+                        "nearby_group_messages": nearby,
                         "recent_message": message[:1000],
                     },
                     provider_id=provider_id,
@@ -839,7 +1007,7 @@ class SanSiErXingPlugin(Star):
             return
         if merge_key(event) in self.pending:
             await self.collect_followup(event)
-        elif answer.choice == "reply" and not self._closing:
+        elif answer.choice == "reply" and not self._game_in_progress(event):
             event.is_wake = True
             event.is_at_or_wake_command = True
 
@@ -1149,9 +1317,10 @@ class SanSiErXingPlugin(Star):
         if scope == "private" and not is_private:
             return False
         sessions = self.config.get("disabled_sessions", []) or []
+        session_id = getattr(event, "session_id", "") or getattr(event.message_obj, "session_id", "")
         if isinstance(sessions, list) and (
             event.unified_msg_origin in sessions
-            or event.message_obj.session_id in sessions
+            or session_id in sessions
         ):
             return False
         users = self.config.get("disabled_users", []) or []
@@ -1579,12 +1748,7 @@ class SanSiErXingPlugin(Star):
         # host-internal attribute.
         if event.get_result() is not None or getattr(event, "_has_send_oper", False):
             return
-        text = (event.get_message_str() or "").strip()
-        window.donate(
-            self._arrival_key(event),
-            text or event.get_message_outline().strip(),
-            *self._extract_attachments(event),
-        )
+        self._donate(window, event)
         if event.is_at_or_wake_command:
             # AstrBot's call_llm flag means the plugin claimed the default route.
             event.should_call_llm(True)
@@ -1622,23 +1786,11 @@ class SanSiErXingPlugin(Star):
             # Lost the creation race (both messages reached this hook
             # within one pipeline tick): donate to the open window and
             # stop so it does not build a second reply.
-            window.donate(
-                self._arrival_key(event),
-                (event.get_message_str() or "").strip()
-                or event.get_message_outline().strip(),
-                *self._extract_attachments(event),
-            )
+            self._donate(window, event)
             event.stop_event()
             return
 
-        window = MergeWindow(
-            self._random_quiet(),
-            float(self.config.get("max_window", 60)),
-            first_message=(event.get_message_str() or "").strip()
-            or event.get_message_outline().strip(),
-            leader_order=self._arrival_key(event),
-            leader_images=self._extract_attachments(event)[0],
-        )
+        window = self._new_window(event)
         # Fold back messages a leader swallowed but never got to answer.
         # A leader can die before the final request hook (provider
         # selection failure, another hook stopping the event), which would
@@ -1701,6 +1853,7 @@ class SanSiErXingPlugin(Star):
         self._leaders.add(task)
         _MERGE_TASK.set(task)
         task.add_done_callback(self._leaders.discard)
+        self._hold_companion_attention(event, task)
         self.pending[key] = window
         thinking = bool(self.config.get("enable_thinking", True))
         await self._hold_window(key, event, window, thinking)
@@ -1746,7 +1899,6 @@ class SanSiErXingPlugin(Star):
                 window.
         """
         passes = 0
-        reviewed = False
         try:
             # Config values are read inside the guard: a dirty min_wait/
             # max_wait would otherwise escape before the finally, leaving
@@ -1852,11 +2004,14 @@ class SanSiErXingPlugin(Star):
                     if expired and not (
                         thinking and passes < THINK_PASS_LIMIT and window.unseen > 0
                     ):
-                        if not reviewed:
-                            reviewed = True
-                            activity = window.last_activity
-                            note = await self._quality_note(event, window)
-                            if window.last_activity != activity:
+                        if window.review_attempts < 2 and (
+                            not window.review_deadline or time.monotonic() < window.review_deadline
+                        ):
+                            if not window.review_deadline:
+                                window.review_deadline = min(time.monotonic() + 20, window.hard_cap)
+                            window.review_attempts += 1
+                            note = await self._review_until_followup(event, window)
+                            if note is None:
                                 continue
                             window.quality_note = note
                         window.close_reason = "quiet"
@@ -1997,26 +2152,15 @@ class SanSiErXingPlugin(Star):
                 # A window is already open: this event must not build a
                 # second, later reply. Donate into it exactly like the star
                 # stage does, then stop this event.
-                existing.donate(
-                    self._arrival_key(event),
-                    (event.get_message_str() or "").strip()
-                    or event.get_message_outline().strip(),
-                    *self._extract_attachments(event),
-                )
+                self._donate(existing, event)
                 event.stop_event()
                 return
-            window = MergeWindow(
-                self._random_quiet(),
-                float(self.config.get("max_window", 60)),
-                first_message=(event.get_message_str() or "").strip()
-                or event.get_message_outline().strip(),
-                leader_order=self._arrival_key(event),
-                leader_images=self._extract_attachments(event)[0],
-            )
+            window = self._new_window(event)
             task = asyncio.current_task()
             self._leaders.add(task)
             _MERGE_TASK.set(task)
             task.add_done_callback(self._leaders.discard)
+            self._hold_companion_attention(event, task)
             self.pending[key] = window
             await self._hold_window(
                 key,
@@ -2034,6 +2178,8 @@ class SanSiErXingPlugin(Star):
             event.stop_event()
             return
         event.set_extra("_reply_merge_from_window", window)
+        if self.config.get("interop_enabled", True):
+            event.set_extra(MERGED_DIALOGUE, self._dialogue_packet(window))
 
         try:
             before, after = window.ordered_messages()
@@ -2057,6 +2203,8 @@ class SanSiErXingPlugin(Star):
                     "\n".join(message.lines).removeprefix("- ").strip()
                     for message in window.all_messages()
                 ],
+                "reviewed": bool(window.quality_note),
+                "reason": window.close_reason,
                 "thoughts": [
                     {
                         "points": v.points,
@@ -2285,9 +2433,10 @@ class SanSiErXingPlugin(Star):
             if not stale_windows:
                 self.stale.pop(key, None)
             logger.info(f"[merge] dropped a reply superseded by a newer window ({key})")
+            event.set_extra(SUPERSEDED, True)
             resp.completion_text = ""
 
-    @filter.command("思维链", alias={"thoughts", "思考链"})
+    @filter.command("三思", alias={"思维链", "thoughts", "思考链"})
     async def show_thoughts(self, event: AstrMessageEvent):
         """Show the latest thought chain of the current chat.
 
@@ -2304,16 +2453,18 @@ class SanSiErXingPlugin(Star):
             The rendered thought chain as one plain-text message.
         """
         chain = self.last_chain.get(merge_key(event))
-        if not chain or not chain["thoughts"]:
-            yield event.plain_result(
-                "还没有思考记录（需开启思维链思考并完成过一次回复）"
-            )
+        if not chain:
+            yield event.plain_result("还没有三思记录。先聊几句，再来看看。")
             return
         messages = [m[:20] for m in chain["messages"][:5]]
         if len(chain["messages"]) > 5:
             messages.append(f"…等{len(chain['messages']) - 5}条")
         lines = [f"🧠 最近一轮思考（{chain['time']}，共{len(chain['thoughts'])}轮）"]
         lines.append("📩 " + " / ".join(m for m in messages if m))
+        if chain.get("reviewed"):
+            lines.append("这一轮带上了回复前的复盘建议。")
+        if chain.get("reason") == "hard_cap":
+            lines.append("等到了窗口上限，先接住已经收到的话。")
         for i, v in enumerate(chain["thoughts"], 1):
             action = v.get("action")
             wait = v.get("wait") or 0
