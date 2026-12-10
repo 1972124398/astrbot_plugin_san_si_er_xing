@@ -1,0 +1,141 @@
+{
+    "min_wait": {
+        "description": "安静期下限（秒）",
+        "hint": "硬性保障：从用户每条消息到达时起算，窗口至少安静这么久才可能关闭——思考判定 reply（用户说完）也只能在下限到点时收尾、无法跳过；判定 wait 时在 下限~max_wait 间取模型建议值。思考失败或关闭时退回在下限与上限间随机（模仿真人阅读）。",
+        "type": "int",
+        "default": 5,
+        "slider": {
+            "min": 1,
+            "max": 30,
+            "step": 1
+        }
+    },
+    "max_wait": {
+        "description": "安静期上限（秒）",
+        "hint": "安静期上限。窗口期内每来一条新消息都会重新思考并重新决定安静期（滑动合并）。",
+        "type": "int",
+        "default": 15,
+        "slider": {
+            "min": 2,
+            "max": 60,
+            "step": 1
+        }
+    },
+    "max_window": {
+        "description": "合并窗口总时长上限（秒）",
+        "hint": "从第一条消息算起，思考排队、上下文读取和模型调用都受此上限约束。到上限后最多再补足一次 min_wait 阅读时间即收尾，避免持续连发或慢模型使窗口一直不关闭。",
+        "type": "int",
+        "default": 60,
+        "slider": {
+            "min": 10,
+            "max": 300,
+            "step": 10
+        }
+    },
+    "max_followups": {
+        "description": "最多合并后续消息条数",
+        "hint": "回复中最多展开多少条后续消息，保留最新内容，较早的以省略标记带过。文字和图片按同一条消息一起筛选，一条消息的多张图片一起转发。",
+        "type": "int",
+        "default": 10,
+        "slider": {
+            "min": 2,
+            "max": 30,
+            "step": 1
+        }
+    },
+    "forward_images": {
+        "description": "转发后续图片/表情包",
+        "hint": "把窗口期内用户发来的图片一并附给模型，与首条图片走同样的下载缩放流程（需要多模态模型才有视觉理解，纯文本模型只会看到占位标记）。",
+        "type": "bool",
+        "default": true
+    },
+    "enable_thinking": {
+        "description": "启用思维链思考",
+        "hint": "开启后，等待期间判断用户是否说完、决定再等多久。配置决策模型后，文字批次由决策模型判断，聊天模型思考时仍可生成供最终回复参考的内心思考。思考失败时自动退回随机等待。",
+        "type": "bool",
+        "default": true
+    },
+    "decision_provider_id": {
+        "description": "消息合并决策模型 ID",
+        "hint": "选择或填写 AstrBot「模型提供商 → 判断」中的提供商 ID。用于决定纯文字批次现在回复还是继续等。留空、批次含需转发的图片或决策服务不可用时沿用聊天模型思考。",
+        "type": "string",
+        "_special": "select_provider_decision",
+        "default": ""
+    },
+    "think_provider_id": {
+        "description": "思考所用模型 Provider ID（可选）",
+        "hint": "留空则使用会话当前模型。可填写一个更快更便宜的小模型 ID，思考更快、成本更低。",
+        "type": "string",
+        "default": ""
+    },
+    "think_style": {
+        "description": "思考语气（可选覆盖）",
+        "hint": "留空时自动把当前人格提示词注入思考层，思考过程（日志与 /思维链）自动使用人格语气。填写后只发送这一小段语气描述、人格原文不会发给思考模型——当思考模型是第三方便宜渠道时可保护人格隐私。优先级高于自动注入。",
+        "type": "string",
+        "default": ""
+    },
+    "think_voice": {
+        "description": "思考语气模式",
+        "hint": "human：像真人在心里自言自语，一两句第一人称的心里话（默认，推荐）。structured：旧的「逐条要点 + 总体判断 + 未解决」分析格式，可用来回退或对比效果。",
+        "type": "string",
+        "options": ["human", "structured"],
+        "default": "human"
+    },
+    "think_context": {
+        "description": "思考时附带最近对话",
+        "hint": "把最近几轮对话记录一并提供给当前使用的思考或决策模型，帮助理解新话题与前文的关系。关闭后只使用当前这批消息。",
+        "type": "bool",
+        "default": true
+    },
+    "usage_scope": {
+        "description": "生效范围",
+        "hint": "选择在哪些聊天里启用防抖：both=全部（默认）、group=仅群聊、private=仅私聊。管理群等不适合等待的场景可配合下面的名单完全关闭。",
+        "type": "string",
+        "options": ["both", "group", "private"],
+        "default": "both"
+    },
+    "disabled_sessions": {
+        "description": "不启用防抖的会话名单",
+        "hint": "填入会话标识（形如 aiocqhttp:GroupMessage:123456 的完整标识，或纯数字的会话 ID），名单内的聊天完全不做防抖、立即回复，就像没装这个插件。",
+        "type": "list",
+        "default": []
+    },
+    "disabled_users": {
+        "description": "不启用防抖的用户名单",
+        "hint": "填入用户 QQ 号/平台 ID，名单内用户的消息完全不做防抖、立即回复。",
+        "type": "list",
+        "default": []
+    },
+    "discard_inflight": {
+        "description": "作废被新消息取代的在途回复",
+        "hint": "本地 Agent 生成无工具的非流式回复期间若收到新消息，可作废旧回复并把原消息带入新窗口。带工具、流式或实时语音的回复由 AstrBot 完整处理。",
+        "type": "bool",
+        "default": true
+    },
+    "quality_passes": {
+        "description": "回复前主模型复盘次数",
+        "hint": "最终回复前让主模型额外检查当前合并消息。每次都是一次独立调用，建议 1 次。设为 0 可关闭。",
+        "type": "int",
+        "default": 1,
+        "slider": {"min": 0, "max": 3, "step": 1}
+    },
+    "quality_provider_id": {
+        "description": "主模型复盘 Provider ID（可选）",
+        "hint": "留空使用当前会话模型。可指定更强模型用于回复前复盘。",
+        "type": "string",
+        "default": ""
+    },
+    "auxiliary_provider_id": {
+        "description": "并行辅助模型 Provider ID（可选）",
+        "hint": "辅助模型只看到本次最近连续消息，不读取会话上下文。它的短建议会与主模型复盘并行执行。留空关闭。",
+        "type": "string",
+        "default": ""
+    },
+    "group_decision_provider_id": {
+        "description": "群聊接话决策模型 ID（可选）",
+        "hint": "配置后，未明确艾特机器人的群消息会先由决策模型判断是否应该接话。决策失败时保持原有群聊唤醒规则。留空关闭。",
+        "type": "string",
+        "_special": "select_provider_decision",
+        "default": ""
+    }
+}
