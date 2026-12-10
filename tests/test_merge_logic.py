@@ -88,16 +88,21 @@ def install_stubs() -> None:
 
     star.Star = _Star
 
+    registry = types.ModuleType("astrbot.core.provider.register")
+    registry.provider_cls_map = {}
     pkg.api = api
     sys.modules["astrbot"] = pkg
-    for mod in (api, event, comps, platform, provider, agent_message, star):
+    for mod in (api, event, comps, platform, provider, agent_message, star, registry):
         sys.modules[mod.__name__] = mod
 
 
 def load_plugin():
-    spec = importlib.util.spec_from_file_location("reply_merge_main", PLUGIN)
+    package = types.ModuleType("reply_merge_plugin")
+    package.__path__ = [str(PLUGIN.parent)]
+    sys.modules[package.__name__] = package
+    spec = importlib.util.spec_from_file_location("reply_merge_plugin.main", PLUGIN)
     module = importlib.util.module_from_spec(spec)
-    sys.modules["reply_merge_main"] = module
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -1488,9 +1493,34 @@ async def test_fresh_history_boundary(m):
     print("fresh history boundary, standalone fallback and saved draft cleanup OK")
 
 
+def test_model_option_compatibility(m):
+    class Config(dict):
+        pass
+
+    config = Config(decision_provider_id="missing-model", group_decision_provider_id="decision-b")
+    config.schema = {"decision_provider_id": {}, "group_decision_provider_id": {}}
+    providers = [
+        {"id": "decision-a", "enable": True, "provider_type": "decision", "model": "Model A"},
+        {"id": "decision-b", "enable": True, "provider_type": "decision", "model": "Model B"},
+        {"id": "disabled", "enable": False, "provider_type": "decision"},
+        {"id": "chat", "enable": True, "provider_type": "chat_completion"},
+    ]
+    manager = types.SimpleNamespace(
+        providers_config=providers,
+        get_merged_provider_config=lambda config: {"provider_source_id": "shared-source", **config},
+    )
+    m.add_decision_model_options(types.SimpleNamespace(provider_manager=manager), config, config.schema)
+    decision = config.schema["decision_provider_id"]
+    assert decision["options"] == ["", "decision-a", "decision-b", "missing-model"]
+    assert decision["labels"][1] == "Model A（shared-source / decision-a）"
+    assert config.schema["group_decision_provider_id"]["options"] == ["", "decision-a", "decision-b"]
+    assert config["decision_provider_id"] == "missing-model"
+
+
 def main() -> None:
     install_stubs()
     m = load_plugin()
+    test_model_option_compatibility(m)
     test_window_grouping(m)
     test_verdict_parsing(m)
     test_scope_gate(m)

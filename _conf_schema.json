@@ -56,15 +56,16 @@
         "default": true
     },
     "decision_provider_id": {
-        "description": "消息合并决策模型 ID",
-        "hint": "选择或填写 AstrBot「模型提供商 → 判断」中的提供商 ID。用于决定纯文字批次现在回复还是继续等。留空、批次含需转发的图片或决策服务不可用时沿用聊天模型思考。",
+        "description": "消息合并决策模型",
+        "hint": "从 AstrBot「模型提供商 → 判断」中选择具体模型。新增判断模型后，重载插件可刷新候选项。用于判断纯文字批次现在回复还是继续等。留空、消息含需转发的图片或决策服务不可用时，由思考模型判断。",
         "type": "string",
         "_special": "select_provider_decision",
         "default": ""
     },
     "think_provider_id": {
-        "description": "思考所用模型 Provider ID（可选）",
-        "hint": "留空则使用会话当前模型。可填写一个更快更便宜的小模型 ID，思考更快、成本更低。",
+        "description": "消息合并思考模型",
+        "_special": "select_provider",
+        "hint": "可选择响应更快的聊天模型。留空使用当前会话模型。",
         "type": "string",
         "default": ""
     },
@@ -96,13 +97,15 @@
     },
     "disabled_sessions": {
         "description": "不启用防抖的会话名单",
-        "hint": "填入会话标识（形如 aiocqhttp:GroupMessage:123456 的完整标识，或纯数字的会话 ID），名单内的聊天完全不做防抖、立即回复，就像没装这个插件。",
+        "_special": "umo",
+        "hint": "选择要跳过防抖的会话，名单中的会话直接进入原有回复流程。",
         "type": "list",
         "default": []
     },
     "disabled_users": {
         "description": "不启用防抖的用户名单",
-        "hint": "填入用户 QQ 号/平台 ID，名单内用户的消息完全不做防抖、立即回复。",
+        "_special": "sender_id",
+        "hint": "按昵称搜索已记录的用户，名单内用户的消息直接进入原有回复流程。",
         "type": "list",
         "default": []
     },
@@ -126,19 +129,21 @@
         "slider": {"min": 0, "max": 3, "step": 1}
     },
     "quality_provider_id": {
-        "description": "主模型复盘 Provider ID（可选）",
+        "description": "回复前复盘模型",
+        "_special": "select_provider",
         "hint": "留空使用当前会话模型。可指定更强模型用于回复前复盘。",
         "type": "string",
         "default": ""
     },
     "auxiliary_provider_id": {
-        "description": "并行辅助模型 Provider ID（可选）",
+        "description": "并行辅助模型",
+        "_special": "select_provider",
         "hint": "辅助模型只看到本次最近连续消息，不读取会话上下文。它的短建议会与主模型复盘并行执行。留空关闭。",
         "type": "string",
         "default": ""
     },
     "group_decision_provider_id": {
-        "description": "群聊接话决策模型 ID（可选）",
+        "description": "群聊接话决策模型",
         "hint": "配置后，未明确艾特机器人的群消息会先由决策模型判断是否应该接话。决策失败时保持原有群聊唤醒规则。留空关闭。",
         "type": "string",
         "_special": "select_provider_decision",

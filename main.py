@@ -74,6 +74,8 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.core.agent.message import TextPart
 
+from .model_options import add_decision_model_options
+
 QUESTION_POLICY = (
     "同一问题首次提问后最多补问一次，换措辞、隔夜或重启不重置。"
     "仍无回应时判断重要性：不重要丢掉，重要只静默保留，等对方主动接续。"
@@ -574,6 +576,7 @@ class SanSiErXingPlugin(Star):
         """
         super().__init__(context)
         self.config = config
+        add_decision_model_options(context, config, ("decision_provider_id", "group_decision_provider_id"))
         # merge_key -> MergeWindow, present only while a leader is waiting.
         self.pending: dict[str, MergeWindow] = {}
         # merge_key -> (MergeWindow, armed_at) for requests that left
