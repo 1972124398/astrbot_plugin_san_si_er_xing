@@ -1189,7 +1189,9 @@ async def test_unanswered_handoff(m):
     for failure in ("cancelled", "provider-selection", "request-hook", "reload"):
         context = FakeContext()
         plugin = m.SanSiErXingPlugin(context, {"enable_thinking": False})
-        plugin._random_quiet = lambda: 0.02
+        # Leave enough time for the test task to cancel deterministically on
+        # slower CI runners before the short debounce deadline expires.
+        plugin._random_quiet = lambda: 1.0 if failure == "cancelled" else 0.02
         event = FakeEvent(
             text="unanswered leader", images=["old-leader-image"], order=5
         )
