@@ -112,6 +112,12 @@
         "type": "bool",
         "default": true
     },
+    "interop_enabled": {
+        "description": "联动配套插件",
+        "hint": "把本轮连发原话交给表情、情绪、记忆和续聊插件。读消息时协调主动发言，群聊接话让正在进行的游戏优先。",
+        "type": "bool",
+        "default": true
+    },
     "quality_passes": {
         "description": "回复前主模型复盘次数",
         "hint": "最终回复前让主模型额外检查当前合并消息。每次都是一次独立调用，建议 1 次。设为 0 可关闭。",
