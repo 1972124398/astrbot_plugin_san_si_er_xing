@@ -1222,7 +1222,7 @@ async def test_unanswered_handoff(m):
             assert isinstance(
                 result[0],
                 asyncio.CancelledError if failure == "cancelled" else RuntimeError,
-            )
+            ), (failure, result)
         assert len(plugin.orphaned[key]) == 1
         now = time.monotonic()
         old = plugin.orphaned[key][0][1]
