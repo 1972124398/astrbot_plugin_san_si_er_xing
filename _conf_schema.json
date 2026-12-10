@@ -137,5 +137,11 @@
         "type": "string",
         "_special": "select_provider_decision",
         "default": ""
+    },
+    "group_bot_aliases": {
+        "description": "群聊中的机器人称呼",
+        "hint": "可填写群昵称、名字和常用简称，帮助决策模型识别没有艾特的称呼。",
+        "type": "list",
+        "default": []
     }
 }

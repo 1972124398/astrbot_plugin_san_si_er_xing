@@ -131,6 +131,15 @@ class FakeEvent:
     def get_sender_id(self):
         return self._sender
 
+    def get_self_id(self):
+        return "bot"
+
+    def get_group_id(self):
+        return "group"
+
+    def get_platform_id(self):
+        return "test"
+
     def is_private_chat(self):
         return self._private
 
@@ -264,6 +273,8 @@ def test_scope_gate(m):
 
 async def test_quality_review_and_group_decision(m):
     calls = {"main": [], "aux": [], "decision": []}
+    main_started = asyncio.Event()
+    auxiliary_started = asyncio.Event()
 
     class Provider:
         def __init__(self, name):
@@ -271,7 +282,12 @@ async def test_quality_review_and_group_decision(m):
 
         async def text_chat(self, **kwargs):
             calls[self.name].append(kwargs)
-            await asyncio.sleep(0.005)
+            if self.name == "main":
+                main_started.set()
+                await auxiliary_started.wait()
+            else:
+                auxiliary_started.set()
+                await main_started.wait()
             return types.SimpleNamespace(completion_text=f"{self.name} note {len(calls[self.name])}")
 
     main_provider = Provider("main")
@@ -287,12 +303,14 @@ async def test_quality_review_and_group_decision(m):
         {"quality_passes": 2, "quality_provider_id": "main-id", "auxiliary_provider_id": "aux-id"},
     )
     window = m.MergeWindow(1, 10, first_message="第一句")
+    window.earlier.append(m.BufferedMessage((0, 0, 0), ["此前一轮"], []))
     window.donate((1, 0, 1), "补充一句", [], [])
     note = await plugin._quality_note(FakeEvent(), window)
     assert len(calls["main"]) == 2
     assert len(calls["aux"]) == 1
     assert "第一句" in calls["aux"][0]["prompt"] and "补充一句" in calls["aux"][0]["prompt"]
     assert "recent_dialogue" not in calls["aux"][0]["prompt"]
+    assert "此前一轮" not in calls["aux"][0]["prompt"]
     assert "辅助模型参考" in note
 
     async def choose(**kwargs):
@@ -304,16 +322,58 @@ async def test_quality_review_and_group_decision(m):
     event = FakeEvent(wake=False)
     event.is_at_or_wake_command = False
     await plugin.decide_group_reply(event)
-    assert event.call_llm is True
+    assert event.is_at_or_wake_command and not event.call_llm
     assert len(calls["decision"]) == 1
     assert calls["decision"][0]["state"]["recent_message"] == "hello"
 
     cached_event = FakeEvent(wake=False)
-    cached_event.is_at_or_wake_command = False
+    cached_event._sender = "another-user"
     await plugin.decide_group_reply(cached_event)
-    assert cached_event.call_llm is True
+    assert not cached_event.is_at_or_wake_command and not cached_event.call_llm
+    assert len(calls["decision"]) == 1
+
+    plugin._group_decisions.clear()
+    plugin.pending[m.merge_key(event)] = window
+    followup = FakeEvent(wake=False, text="再补一句")
+    await plugin.collect_followup(followup)
+    await plugin.decide_group_reply(followup)
+    assert window.buffer[-1].lines == ["- 再补一句"]
+    assert not followup.is_at_or_wake_command
     assert len(calls["decision"]) == 1
     print("bounded parallel review and group decision routing OK")
+
+
+async def test_followup_during_quality_review(m):
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    plugin = m.SanSiErXingPlugin(
+        None, {"enable_thinking": False, "min_wait": 0.01, "max_wait": 0.01}
+    )
+    leader = FakeEvent(text="第一句")
+
+    async def review(_event, window):
+        assert len(window.all_messages()) == 1
+        entered.set()
+        await finish.wait()
+        return "只看过第一句的意见"
+
+    plugin._quality_note = review
+    task = asyncio.create_task(plugin.hold_window(leader))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await plugin.collect_followup(FakeEvent(text="补充一句"))
+        finish.set()
+        await asyncio.wait_for(task, 1)
+        req = request("第一句")
+        await plugin.merge_tail(leader, req)
+        assert "补充一句" in req.prompt
+        assert not req.extra_user_content_parts
+    finally:
+        finish.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    print("follow-up during review keeps merged input and drops stale advice OK")
 
 
 def test_stale_reply_discard(m):
@@ -581,7 +641,7 @@ async def test_real_think_unseen(m):
         provider = FakeProvider(complete)
         plugin = m.SanSiErXingPlugin(
             FakeContext(provider),
-            {"min_wait": 0.02, "max_wait": 0.03, "think_context": False},
+            {"min_wait": 0.02, "max_wait": 0.03, "think_context": False, "quality_passes": 0},
         )
         event = FakeEvent()
         key = m.merge_key(event)
@@ -1189,9 +1249,7 @@ async def test_unanswered_handoff(m):
     for failure in ("cancelled", "provider-selection", "request-hook", "reload"):
         context = FakeContext()
         plugin = m.SanSiErXingPlugin(context, {"enable_thinking": False})
-        # Leave enough time for the test task to cancel deterministically on
-        # slower CI runners before the short debounce deadline expires.
-        plugin._random_quiet = lambda: 1.0 if failure == "cancelled" else 0.02
+        plugin._random_quiet = lambda: 0.02
         event = FakeEvent(
             text="unanswered leader", images=["old-leader-image"], order=5
         )
@@ -1300,6 +1358,7 @@ async def run_async_regressions(m):
     m.THINK_REPLY_PAUSE = 0.001
     try:
         await test_quality_review_and_group_decision(m)
+        await test_followup_during_quality_review(m)
         await test_fresh_history_boundary(m)
         await test_peer_event_and_request_interop(m)
         await test_decision_model_routes_text_and_keeps_image_thinking(m)
