@@ -144,15 +144,28 @@
     },
     "group_decision_provider_id": {
         "description": "群聊接话决策模型",
-        "hint": "配置后，未明确艾特机器人的群消息会先由决策模型判断是否应该接话。决策失败时保持原有群聊唤醒规则。留空关闭。",
+        "hint": "结合当前消息、近期群聊、机器人称呼、@ 和引用，判断是否应答、主动插话或保持安静。留空关闭群聊决策。",
         "type": "string",
         "_special": "select_provider_decision",
         "default": ""
+    },
+    "group_interjection_percent": {
+        "description": "群聊主动插话概率（%）",
+        "hint": "决策模型认为适合主动参与时的随机触发概率。设为 0 关闭主动插话。直接应答不受此概率影响。",
+        "type": "int",
+        "default": 2,
+        "slider": {"min": 0, "max": 10, "step": 1}
     },
     "group_bot_aliases": {
         "description": "群聊中的机器人称呼",
         "hint": "可填写群昵称、名字和常用简称，帮助决策模型识别没有艾特的称呼。",
         "type": "list",
         "default": []
+    },
+    "group_decision_prompt": {
+        "description": "群聊接话补充提示词",
+        "hint": "补充机器人在群里的称呼、常见的喊人方式、话题偏好或适合插话的场景。留空使用默认规则。最多使用前 1200 字符。",
+        "type": "text",
+        "default": ""
     }
 }
