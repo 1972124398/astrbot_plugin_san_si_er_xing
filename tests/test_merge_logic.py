@@ -47,6 +47,9 @@ def install_stubs() -> None:
         def on_llm_response(self, *_a, **_k):
             return lambda f: f
 
+        def after_message_sent(self, *_a, **_k):
+            return lambda f: f
+
         def on_astrbot_loaded(self, *_a, **_k):
             return lambda f: f
 
@@ -56,7 +59,7 @@ def install_stubs() -> None:
     event.filter = _Filter()
 
     comps = types.ModuleType("astrbot.api.message_components")
-    for name in ("At", "File", "Forward", "Image", "Record", "Video"):
+    for name in ("At", "File", "Forward", "Image", "Record", "Reply", "Video"):
         setattr(comps, name, type(name, (), {}))
 
     platform = types.ModuleType("astrbot.api.platform")
@@ -328,7 +331,11 @@ async def test_quality_review_and_group_decision(m):
     previous = FakeEvent(text="刚才这个笑话是谁讲的？")
     await plugin.decide_group_reply(previous)
     event = FakeEvent(wake=False)
-    event.is_at_or_wake_command = False
+    event.set_extra("w1_group_reply_mode", "decision")
+    await plugin.bypass_group_probability(event)
+    assert event.is_at_or_wake_command  # AstrBot's probability check skips the event here.
+    await plugin.restore_group_wake(event)
+    assert not event.is_at_or_wake_command
     await plugin.decide_group_reply(event)
     assert event.is_at_or_wake_command and not event.call_llm
     assert len(calls["decision"]) == 1
@@ -338,31 +345,186 @@ async def test_quality_review_and_group_decision(m):
             config={}, companion_snapshot=lambda origin: {"current_game": {"phase": "playing"}}
         ),
     )
-    decision_times = plugin._group_decisions.copy()
-    plugin._group_decisions.clear()
     during_game = FakeEvent(wake=False, text="这回合怎么走")
+    during_game._extra["w1_group_reply_mode"] = "decision"
     await plugin.decide_group_reply(during_game)
-    assert not during_game.is_at_or_wake_command and len(calls["decision"]) == 1
+    assert not during_game.is_at_or_wake_command
+    assert len(calls["decision"]) == 1
     context.get_registered_star = lambda name: None
-    plugin._group_decisions.update(decision_times)
-    assert calls["decision"][0]["state"]["recent_message"] == "hello"
-    assert calls["decision"][0]["state"]["nearby_group_messages"][0]["text"] == previous.get_message_str()
+    assert calls["decision"][0]["state"]["current_message"]["text"] == "hello"
+    assert calls["decision"][0]["state"]["recent_group_messages"][0]["text"] == previous.get_message_str()
 
     cached_event = FakeEvent(wake=False)
-    cached_event._sender = "another-user"
     await plugin.decide_group_reply(cached_event)
-    assert not cached_event.is_at_or_wake_command and not cached_event.call_llm
-    assert len(calls["decision"]) == 1
+    assert cached_event.is_at_or_wake_command and not cached_event.call_llm
+    assert len(calls["decision"]) == 2
+    assert calls["decision"][1]["state"]["current_message"]["text"] == "hello"
+    assert calls["decision"][1]["state"]["recent_group_messages"][0]["text"] == previous.get_message_str()
 
-    plugin._group_decisions.clear()
+    skipped_event = FakeEvent(wake=False, text="这句不该接")
+    skipped_event.set_extra("w1_group_reply_mode", "decision")
+    context.decision.choose = lambda **_kwargs: asyncio.sleep(
+        0, result=types.SimpleNamespace(choice="skip")
+    )
+    await plugin.decide_group_reply(skipped_event)
+    assert not skipped_event.is_at_or_wake_command
+
+    probability_event = FakeEvent(wake=False)
+    probability_event._extra["w1_group_reply_mode"] = "probability"
+    await plugin.bypass_group_probability(probability_event)
+    assert not probability_event.is_at_or_wake_command
+    await plugin.decide_group_reply(probability_event)
+    assert not probability_event.is_stopped()
+    assert len(calls["decision"]) == 2
+
     plugin.pending[m.merge_key(event)] = window
     followup = FakeEvent(wake=False, text="再补一句")
     await plugin.collect_followup(followup)
     await plugin.decide_group_reply(followup)
     assert window.buffer[-1].lines == ["- 再补一句"]
     assert not followup.is_at_or_wake_command
-    assert len(calls["decision"]) == 1
+    assert len(calls["decision"]) == 2
     print("bounded parallel review and group decision routing OK")
+
+
+async def test_group_interjection(m):
+    from unittest.mock import patch
+
+    context = FakeContext()
+    verdict = "interject"
+    calls = []
+
+    async def choose(**kwargs):
+        calls.append(kwargs)
+        return types.SimpleNamespace(choice=verdict)
+
+    context.decision = types.SimpleNamespace(choose=choose)
+    plugin = m.SanSiErXingPlugin(context, {"group_decision_provider_id": "judge-id"})
+
+    async def dispatch(sender, *, wake=False, group="room"):
+        event = FakeEvent(sender=sender, wake=wake, text="大家周末都去哪玩？")
+        event.get_group_id = lambda: group
+        event.set_extra("w1_group_reply_mode", "decision")
+        await plugin.bypass_group_probability(event)
+        assert event.is_at_or_wake_command
+        await plugin.restore_group_wake(event)
+        await plugin.decide_group_reply(event)
+        return event
+
+    with (
+        patch.object(m.random, "random", side_effect=[0.02, 0.019, 0.0, 0.0]) as draw,
+        patch.object(m.logger, "info") as log,
+    ):
+        assert not (await dispatch("first")).is_at_or_wake_command
+        accepted = await dispatch("second")
+        assert accepted.is_at_or_wake_command and not accepted.call_llm
+        assert accepted.get_extra(m.GROUP_REPLY_DECISION)[0] == "interject"
+        accepted.set_extra("_reply_merge_window", m.MergeWindow(1, 10, first_message="周末"))
+        req = request("大家周末都去哪玩？")
+        await plugin.merge_tail(accepted, req)
+        assert req.prompt == "大家周末都去哪玩？"
+        assert any(part.temporary and "在群聊中主动接话" in part.text for part in req.extra_user_content_parts)
+        assert (await dispatch("second")).get_extra(m.GROUP_REPLY_DECISION)[0] == "interject"
+        assert (await dispatch("fourth", group="other")).get_extra(m.GROUP_REPLY_DECISION)[0] == "interject"
+
+        verdict = "reply"
+        assert (await dispatch("fifth")).is_at_or_wake_command
+        verdict = "skip"
+        assert not (await dispatch("sixth", group="quiet")).is_at_or_wake_command
+        calls_before_mention = len(calls)
+        assert (await dispatch("seventh", wake=True)).is_at_or_wake_command
+        assert len(calls) == calls_before_mention
+
+        plugin.config["group_interjection_percent"] = 0
+        verdict = "interject"
+        assert not (await dispatch("eighth", group="disabled")).is_at_or_wake_command
+        assert "interject" not in calls[-1]["criteria"]
+        assert draw.call_count == 4
+        messages = [call.args[0] for call in log.call_args_list]
+        for status in (
+            "调用模型",
+            "已判断：适合插话，概率未命中",
+            "已判断：主动插话",
+            "已判断：进入回复流程",
+            "已判断：保持安静",
+            "未调用：消息已明确唤醒",
+        ):
+            assert f"[三思而行] 群聊决策 {status}" in messages
+    print("group interjections honor the verdict and draw without a cooldown OK")
+
+
+async def test_group_context_and_reply_guidance(m):
+    now = m.time.time()
+    calls = []
+
+    async def choose(**kwargs):
+        calls.append(kwargs)
+        return types.SimpleNamespace(choice="reply")
+
+    def row(ident, seconds_ago, role, text):
+        return types.SimpleNamespace(
+            id=ident, created_at=now - seconds_ago, sender_id="bot" if role == "bot" else "u1",
+            sender_name="Bot" if role == "bot" else "Member",
+            content={"type": role, "message": [{"type": "plain", "text": text}]},
+        )
+
+    async def get_history(platform_id, origin, *, page_size):
+        assert (platform_id, origin, page_size) == ("test", "aiocqhttp:GroupMessage:1", 24)
+        return [
+            row(10, 601, "bot", "已过期的旧话题"),
+            row(11, 10, "user", "讲讲发布前的检查"),
+            row(12, 5, "bot", "先检查依赖，再检查权限"),
+            row(13, 1, "user", "那第二项呢？"),
+            row(14, 0, "user", "之后才到达的新消息"),
+        ]
+
+    context = FakeContext()
+    context.decision = types.SimpleNamespace(choose=choose)
+    context.message_history_manager = types.SimpleNamespace(get=get_history)
+    plugin = m.SanSiErXingPlugin(context, {
+        "group_decision_provider_id": "judge", "group_bot_aliases": ["小星"],
+        "group_decision_prompt": "群友喊小星是在找你。",
+    })
+    previous = FakeEvent(text="讲讲发布前的检查")
+    previous.set_extra("_current_platform_message_history_id", 11)
+    await plugin.decide_group_reply(previous)
+    previous.get_result = lambda: types.SimpleNamespace(get_plain_text=lambda: "先检查依赖，再检查权限")
+    await plugin.remember_group_reply(previous)
+
+    event = FakeEvent(wake=False, text="那第二项呢？")
+    event.set_extra("_current_platform_message_history_id", 13)
+    quoted = m.Reply()
+    quoted.sender_id, quoted.sender_nickname, quoted.message_str = "bot", "小星", "先检查依赖，再检查权限"
+    event.get_messages = lambda: [quoted]
+    await plugin.decide_group_reply(event)
+    state = calls[0]["state"]
+    assert "群友喊小星是在找你。" in calls[0]["question"]
+    assert state["bot_aliases"] == ["小星"]
+    assert state["current_message"]["quote"]["sender_id"] == "bot"
+    assert [entry["text"] for entry in state["recent_group_messages"]] == [
+        "讲讲发布前的检查", "先检查依赖，再检查权限",
+    ]
+    assert state["recent_group_messages"][-1]["reply_to_sender_id"] == "u1"
+
+    event.set_extra("_reply_merge_window", plugin._new_window(event))
+    req = request(event.get_message_str())
+    await plugin.merge_tail(event, req)
+    assert req.prompt == event.get_message_str()
+    guidance = req.extra_user_content_parts[0]
+    assert guidance.temporary and "延续与你的对话" in guidance.text
+    assert "先检查依赖，再检查权限" in guidance.text
+
+    other = FakeEvent(wake=False, text="你来看看")
+    other.set_extra("w1_group_reply_mode", "decision")
+    other.message_obj.raw_message = {"mentions": {"state": "known", "userIds": ["u2"]}}
+    await plugin.decide_group_reply(other)
+    assert not other.is_at_or_wake_command and len(calls) == 1
+
+    plugin.config["decision_provider_id"] = "merge-judge"
+    await plugin._think(event, event.get_message_str(), plugin._new_window(event), elapsed=2, remaining=10)
+    assert calls[-1]["provider_id"] == "merge-judge"
+    assert calls[-1]["state"]["recent_group_messages"] == state["recent_group_messages"]
+    print("group history, quote routing, custom prompt and contextual reply OK")
 
 
 async def test_followup_during_quality_review(m):
@@ -1392,6 +1554,8 @@ async def run_async_regressions(m):
     m.THINK_REPLY_PAUSE = 0.001
     try:
         await test_quality_review_and_group_decision(m)
+        await test_group_interjection(m)
+        await test_group_context_and_reply_guidance(m)
         await test_followup_during_quality_review(m)
         await test_fresh_history_boundary(m)
         await test_peer_event_and_request_interop(m)
