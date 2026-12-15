@@ -442,7 +442,7 @@ async def test_group_interjection(m):
         assert draw.call_count == 4
         messages = [call.args[0] for call in log.call_args_list]
         for status in (
-            "调用模型",
+            "调用模型：第 1 次判断，共 1 条连发",
             "已判断：适合插话，概率未命中",
             "已判断：主动插话",
             "已判断：进入回复流程",
@@ -451,6 +451,91 @@ async def test_group_interjection(m):
         ):
             assert f"[三思而行] 群聊决策 {status}" in messages
     print("group interjections honor the verdict and draw without a cooldown OK")
+
+
+async def test_group_decision_batches_before_and_during_judgment(m):
+    first_call = asyncio.Event()
+    second_call = asyncio.Event()
+    release = asyncio.Event()
+    release_second = asyncio.Event()
+    calls = []
+
+    async def choose(**kwargs):
+        calls.append(kwargs["state"])
+        if len(calls) == 1:
+            first_call.set()
+            await release.wait()
+            return types.SimpleNamespace(choice="skip")
+        second_call.set()
+        await release_second.wait()
+        return types.SimpleNamespace(choice="reply")
+
+    context = FakeContext()
+    context.decision = types.SimpleNamespace(choose=choose)
+    plugin = m.SanSiErXingPlugin(context, {
+        "group_decision_provider_id": "judge", "min_wait": 0.04, "max_wait": 0.04,
+        "quality_passes": 0, "enable_thinking": False,
+    })
+    leader = FakeEvent(wake=False, text="还有一件事", order=1)
+    followup = FakeEvent(wake=False, text="是你刚讲的那个", order=2)
+    late = FakeEvent(wake=False, text="你会怎么处理？", order=3)
+    after = FakeEvent(wake=False, text="补一下我的限制", order=4)
+
+    async def run_leader():
+        await plugin.decide_group_reply(leader)
+        await plugin.hold_window(leader)
+
+    task = asyncio.create_task(run_leader())
+    await asyncio.sleep(0)
+    await plugin.decide_group_reply(followup)
+    await asyncio.wait_for(first_call.wait(), 1)
+    await plugin.decide_group_reply(late)
+    release.set()
+    await asyncio.wait_for(second_call.wait(), 1)
+    follow_on = asyncio.create_task(plugin.decide_group_reply(after))
+    await asyncio.sleep(0)
+    assert not follow_on.done()
+    release_second.set()
+    await asyncio.wait_for(follow_on, 1)
+    await asyncio.wait_for(task, 1)
+
+    assert [[entry["text"] for entry in state["current_messages"]] for state in calls] == [
+        [leader.get_message_str(), followup.get_message_str()],
+        [leader.get_message_str(), followup.get_message_str(), late.get_message_str()],
+    ]
+    assert all(state["recent_group_messages"] == [] for state in calls)
+    assert leader.is_at_or_wake_command and not followup.is_at_or_wake_command and not late.is_at_or_wake_command
+    window = leader.get_extra("_reply_merge_window")
+    assert [message.lines[0] for message in window.all_messages()] == [
+        "- 还有一件事", "- 是你刚讲的那个", "- 你会怎么处理？", "- 补一下我的限制",
+    ]
+    assert not plugin._group_batches
+    req = request(leader.get_message_str())
+    await plugin.merge_tail(leader, req)
+    assert all(req.prompt.count(event.get_message_str()) == 1 for event in (leader, followup, late, after))
+    print("group decision batches fragments and rejudges changed input once OK")
+
+
+async def test_explicit_wake_adopts_group_batch(m):
+    called = []
+
+    async def choose(**kwargs):
+        called.append(kwargs)
+        return types.SimpleNamespace(choice="skip")
+
+    context = FakeContext()
+    context.decision = types.SimpleNamespace(choose=choose)
+    plugin = m.SanSiErXingPlugin(context, {"group_decision_provider_id": "judge"})
+    leader = FakeEvent(wake=False, text="帮我看看", order=1)
+    wake = FakeEvent(wake=True, text="就刚才那件事", order=2)
+    task = asyncio.create_task(plugin.decide_group_reply(leader))
+    await asyncio.sleep(0)
+    await plugin.decide_group_reply(wake)
+    await asyncio.wait_for(task, 1)
+    window = wake.get_extra(m.GROUP_PREPARED_WINDOW)
+    assert [message.lines[0] for message in window.all_messages()] == ["- 帮我看看", "- 就刚才那件事"]
+    assert wake.is_at_or_wake_command and not leader.is_at_or_wake_command and not called
+    print("explicit group wake adopts the pending text without a decision call OK")
 
 
 async def test_group_context_and_reply_guidance(m):
@@ -1619,11 +1704,15 @@ async def run_async_regressions(m):
         m: Imported plugin module.
     """
     settle, pause = m.THINK_SETTLE_SECONDS, m.THINK_REPLY_PAUSE
+    group_quiet = m.GROUP_DECISION_QUIET
     m.THINK_SETTLE_SECONDS = 0.001
     m.THINK_REPLY_PAUSE = 0.001
+    m.GROUP_DECISION_QUIET = 0.02
     try:
         await test_quality_review_and_group_decision(m)
         await test_group_interjection(m)
+        await test_group_decision_batches_before_and_during_judgment(m)
+        await test_explicit_wake_adopts_group_batch(m)
         await test_group_context_and_reply_guidance(m)
         await test_group_broadcast_followup_and_name_call(m)
         await test_followup_during_quality_review(m)
@@ -1646,6 +1735,7 @@ async def run_async_regressions(m):
     finally:
         m.THINK_SETTLE_SECONDS = settle
         m.THINK_REPLY_PAUSE = pause
+        m.GROUP_DECISION_QUIET = group_quiet
 
 
 async def test_peer_event_and_request_interop(m):
