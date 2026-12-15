@@ -157,8 +157,8 @@
         "slider": {"min": 0, "max": 10, "step": 1}
     },
     "group_bot_aliases": {
-        "description": "群聊中的机器人称呼",
-        "hint": "可填写群昵称、名字和常用简称，帮助决策模型识别没有艾特的称呼。",
+        "description": "机器人名字",
+        "hint": "填写机器人在群里的名字，可填多个。单独喊名字只用于唤醒。",
         "type": "list",
         "default": []
     },
