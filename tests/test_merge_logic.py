@@ -471,7 +471,7 @@ async def test_group_context_and_reply_guidance(m):
     async def get_history(platform_id, origin, *, page_size):
         assert (platform_id, origin, page_size) == ("test", "aiocqhttp:GroupMessage:1", 24)
         return [
-            row(10, 601, "bot", "已过期的旧话题"),
+            row(10, 86400, "bot", "更早的群消息"),
             row(11, 10, "user", "讲讲发布前的检查"),
             row(12, 5, "bot", "先检查依赖，再检查权限"),
             row(13, 1, "user", "那第二项呢？"),
@@ -502,9 +502,10 @@ async def test_group_context_and_reply_guidance(m):
     assert state["bot_aliases"] == ["小星"]
     assert state["current_message"]["quote"]["sender_id"] == "bot"
     assert [entry["text"] for entry in state["recent_group_messages"]] == [
-        "讲讲发布前的检查", "先检查依赖，再检查权限",
+        "更早的群消息", "讲讲发布前的检查", "先检查依赖，再检查权限",
     ]
     assert state["recent_group_messages"][-1]["reply_to_sender_id"] == "u1"
+    assert all("seconds_ago" not in entry for entry in state["recent_group_messages"])
 
     event.set_extra("_reply_merge_window", plugin._new_window(event))
     req = request(event.get_message_str())
@@ -525,6 +526,74 @@ async def test_group_context_and_reply_guidance(m):
     assert calls[-1]["provider_id"] == "merge-judge"
     assert calls[-1]["state"]["recent_group_messages"] == state["recent_group_messages"]
     print("group history, quote routing, custom prompt and contextual reply OK")
+
+
+async def test_group_broadcast_followup_and_name_call(m):
+    provider_calls = []
+
+    async def skip(**kwargs):
+        provider_calls.append(kwargs)
+        return types.SimpleNamespace(choice="skip")
+
+    broadcast = "早上的群消息。" + "今日有几件事。" * 50 + "其中一地发生了5.8级地震。"
+
+    async def history(*args, **kwargs):
+        return [types.SimpleNamespace(
+            id=1, created_at=m.time.time() - 86400, sender_id="bot", sender_name="bot",
+            content={"type": "bot", "message": [{"type": "plain", "text": broadcast}]},
+        )]
+
+    context = FakeContext()
+    context.decision = types.SimpleNamespace(choose=skip)
+    context.message_history_manager = types.SimpleNamespace(get=history)
+    plugin = m.SanSiErXingPlugin(context, {
+        "group_decision_provider_id": "judge", "decision_provider_id": "judge",
+        "group_bot_aliases": ["神圣发布"], "group_interjection_percent": 0,
+    })
+    unrelated = FakeEvent(wake=False, text="你说为啥这张发票开不了")
+    await plugin.decide_group_reply(unrelated)
+    assert not unrelated.is_at_or_wake_command and len(provider_calls) == 1
+    plugin._group_dialogue.clear()
+
+    followup = FakeEvent(wake=False, text="你说为啥5.8级地震还会是重大伤亡")
+    await plugin.decide_group_reply(followup)
+    assert followup.is_at_or_wake_command and len(provider_calls) == 1
+    assert "5.8级地震" in followup.get_extra(m.GROUP_REPLY_DECISION)[1][-1]["text"]
+
+    call = FakeEvent(wake=False, text="神圣发布！")
+    context.decision = None
+    await plugin.decide_group_reply(call)
+    assert call.is_at_or_wake_command and call.get_extra(m.GROUP_ALIAS_CALL)
+    window = plugin._new_window(call)
+    verdict = await plugin._think(call, window.first_message, window, elapsed=1, remaining=9)
+    assert verdict.action == "reply" and not context.provider.calls
+    call.set_extra("_reply_merge_window", window)
+    req = request(call.get_message_str())
+    await plugin.merge_tail(call, req)
+    assert req.prompt == call.get_message_str()
+    assert any(
+        part.temporary and '名字是 ["神圣发布"]' in part.text
+        and "只是喊你的名字" in part.text
+        for part in req.extra_user_content_parts
+    )
+
+    addressed = FakeEvent(wake=False, text="神圣发布，前面那件事怎么看？")
+    await plugin.decide_group_reply(addressed)
+    assert addressed.is_at_or_wake_command and not addressed.get_extra(m.GROUP_ALIAS_CALL)
+
+    context.decision = types.SimpleNamespace(choose=skip)
+    about = FakeEvent(wake=False, text="神圣发布这个机器人怎么没回复你？")
+    await plugin.decide_group_reply(about)
+    assert not about.is_at_or_wake_command and len(provider_calls) == 1
+    sampled = about.get_extra(m.GROUP_MESSAGE)
+    for index in range(15):
+        plugin._remember_group_message(about, m.GroupMessage(
+            sampled.timestamp - 100000 + index, "member", "u2", "Member", f"消息 {index}",
+        ))
+    history_window = await plugin._recent_group_messages(about, sampled)
+    assert len(history_window) == m.GROUP_CONTEXT_MESSAGES
+    assert history_window[0].text == "消息 7"
+    print("broadcast follow-ups and configured name calls preserve their intent OK")
 
 
 async def test_followup_during_quality_review(m):
@@ -1556,6 +1625,7 @@ async def run_async_regressions(m):
         await test_quality_review_and_group_decision(m)
         await test_group_interjection(m)
         await test_group_context_and_reply_guidance(m)
+        await test_group_broadcast_followup_and_name_call(m)
         await test_followup_during_quality_review(m)
         await test_fresh_history_boundary(m)
         await test_peer_event_and_request_interop(m)
