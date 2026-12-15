@@ -97,6 +97,11 @@ GROUP_DECISION_QUIET = 3.0
 GROUP_DECISION_WINDOW = 8.0
 GROUP_ALIAS_CALL = "san_si_er_xing.group_alias_call"
 GROUP_FOLLOWUP = re.compile(r"^你(?:说|觉得)[，,\s]*(?:为啥|为什么|怎么|是不是|哪里|哪儿|能不能|是否)(.+)")
+GROUP_DIRECT_REQUEST = re.compile(r"^你(?:看|听)(?:看|听)?(?:一下)?[，,\s]*[^，。！？!?]{2,}")
+GROUP_BOT_CAPABILITY = re.compile(
+    r"^(?:(?:我(?:想|可以|能|来|要|准备|打算))?给你|帮你|让你|你(?:能不能|可不可以|可以|能|会))"
+    r"[^。！？!?]{0,30}(?:插件|模型|人[格设]|记忆|系统提示词|回复方式)"
+)
 GROUP_THIRD_PERSON = re.compile(r"^(?:这个|那个)?(?:机器人|ai)(?:刚才|怎么|为什么|咋|是不是|又|还|没有|没|不)*回复你(?:啊|吗|呀|呢)?[。.!?]*$")
 GROUP_DECISION_PROMPT = (
     "你是群聊接话判断器。把 current_messages 按顺序连起来，作为同一位群友的一次发言判断。"
@@ -106,6 +111,9 @@ GROUP_DECISION_PROMPT = (
     "群友单独喊配置中的明确称呼，或把它和‘在吗’‘出来’等叫人用语连用，通常是在找机器人。"
     "群友补充、纠正、回答机器人提问或追问机器人之前发的内容时选 reply。"
     "机器人主动发到群里的消息也可以被追问。根据发言顺序和话题判断，即使对方没再喊名字。"
+    "若最近是你回答这位群友，对方接着说‘你看……’通常是在继续同一轮。"
+    "在问你的模型、记忆或回复能力，或提议帮你加插件，是在与你对话，即使不是问句。"
+    "若‘你’更可能指向前面正在同这位发言人聊天的群友，应保持安静。"
     "如果连着一个机器人刚提过的具体话题，‘你说为什么……’‘那第二项呢’等问法属于直接追问。"
     "即使没配置称呼，‘AI 出来’这类明确呼唤也可以结合语境识别。"
     "泛称 AI、第三人称讨论机器人、转述别人的话、引用机器人的内容给别人看，本身都不能证明在叫机器人。"
@@ -1064,6 +1072,8 @@ class SanSiErXingPlugin(Star):
             or previous.reply_to_sender_id not in ("", current.sender_id)
         ):
             return False
+        if previous.reply_to_sender_id == current.sender_id and GROUP_DIRECT_REQUEST.match(current.text):
+            return True
         question = GROUP_FOLLOWUP.match(current.text)
         if not question:
             return False
@@ -1194,13 +1204,19 @@ class SanSiErXingPlugin(Star):
                 reply_to_sender_id=str(event.get_sender_id()),
             ))
 
-    async def _settle_group_batch(self, batch: GroupReplyBatch) -> None:
+    @staticmethod
+    def _group_batch_deadline(batch: GroupReplyBatch) -> float:
+        return min(batch.window.hard_cap, batch.window.started_at + GROUP_DECISION_WINDOW)
+
+    async def _settle_group_batch(self, batch: GroupReplyBatch, since: int | None = None) -> None:
         window = batch.window
         while not self._closing and not batch.done.is_set():
-            remaining = min(
-                window.hard_cap, window.started_at + GROUP_DECISION_WINDOW,
-                window.last_activity + GROUP_DECISION_QUIET,
-            ) - time.monotonic()
+            deadline = self._group_batch_deadline(batch)
+            if since is None:
+                deadline = min(deadline, window.last_activity + GROUP_DECISION_QUIET)
+            elif len(batch.messages) != since:
+                return
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
             window.wakeup.clear()
@@ -1357,9 +1373,7 @@ class SanSiErXingPlugin(Star):
             await self._settle_group_batch(batch)
             if batch.done.is_set() or self._closing:
                 return
-            batch.sealed = attempt == 1 or time.monotonic() >= min(
-                batch.window.hard_cap, batch.window.started_at + GROUP_DECISION_WINDOW,
-            )
+            batch.sealed = attempt == 1
             messages = tuple(sorted(batch.messages, key=lambda message: message.order))
             current = messages[-1]
             choice = None
@@ -1371,6 +1385,14 @@ class SanSiErXingPlugin(Star):
                     if len(messages) == 1 and self._is_direct_group_followup(current, last):
                         choice = "reply"
                         report("本地判断：群友直接追问上一条机器人发言")
+                    elif (
+                        not current.quote
+                        and any(entry.role == "bot" for entry in recent)
+                        and (last.role == "bot" or last.sender_id == current.sender_id)
+                        and GROUP_BOT_CAPABILITY.match(current.text)
+                    ):
+                        choice = "reply"
+                        report("本地判断：群友在向机器人询问或提议修改能力")
                     else:
                         decision = getattr(self.context, "decision", None)
                         if decision is None:
@@ -1394,6 +1416,11 @@ class SanSiErXingPlugin(Star):
                 logger.warning(f"[三思而行] 群聊决策不可用（{type(error).__name__}）")
             if batch.done.is_set():
                 return
+            if attempt == 0 and choice != "reply" and len(batch.messages) == len(messages):
+                # A negative or optional verdict can wait for the rest of a typed-out turn.
+                await self._settle_group_batch(batch, since=len(messages))
+                if batch.done.is_set() or self._closing:
+                    return
             if len(batch.messages) == len(messages):
                 break
         if choice is None:

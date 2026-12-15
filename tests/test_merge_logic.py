@@ -538,6 +538,49 @@ async def test_explicit_wake_adopts_group_batch(m):
     print("explicit group wake adopts the pending text without a decision call OK")
 
 
+async def test_group_decision_reopens_quiet_verdict_and_recognizes_direct_turns(m):
+    calls = []
+    first_verdict = asyncio.Event()
+
+    async def choose(**kwargs):
+        calls.append([msg["text"] for msg in kwargs["state"]["current_messages"]])
+        first_verdict.set()
+        return types.SimpleNamespace(choice="skip")
+
+    context = FakeContext()
+    context.decision = types.SimpleNamespace(choose=choose)
+    plugin = m.SanSiErXingPlugin(context, {"group_decision_provider_id": "judge"})
+    leader = FakeEvent(wake=False, text="这边雪好大", order=1)
+    fragment = FakeEvent(wake=False, text="周末还能过去吗？", order=2)
+    task = asyncio.create_task(plugin.decide_group_reply(leader))
+    await asyncio.wait_for(first_verdict.wait(), 1)
+    await asyncio.sleep(0)
+    assert not task.done()
+    await plugin.decide_group_reply(fragment)
+    await asyncio.wait_for(task, 1)
+    assert calls == [[leader.get_message_str()], [leader.get_message_str(), fragment.get_message_str()]]
+    assert not leader.is_at_or_wake_command and not fragment.is_at_or_wake_command
+
+    bot_message = m.GroupMessage(m.time.time(), "bot", "bot", "机器人", "我在呢，你想说什么？", reply_to_sender_id="u1")
+    plugin._remember_group_message(leader, bot_message)
+    direct = FakeEvent(wake=False, text="你看下雪", order=3)
+    await plugin.decide_group_reply(direct)
+    assert direct.is_at_or_wake_command and len(calls) == 2
+    plugin._claim_group_window(direct)
+
+    capability = FakeEvent(wake=False, text="我可以给你做一个插件，让你短时间和自己对话", order=4)
+    await plugin.decide_group_reply(capability)
+    assert capability.is_at_or_wake_command and len(calls) == 2
+    plugin._claim_group_window(capability)
+
+    other = FakeEvent(wake=False, text="我也能装一个吗？", sender="u2", order=5)
+    await plugin.decide_group_reply(other)
+    peer_reply = FakeEvent(wake=False, text="我可以给你装一个插件", order=6)
+    await plugin.decide_group_reply(peer_reply)
+    assert not peer_reply.is_at_or_wake_command and calls[-1] == [peer_reply.get_message_str()]
+    print("negative group verdicts wait for a final continuation and direct turns bypass interjection OK")
+
+
 async def test_group_context_and_reply_guidance(m):
     now = m.time.time()
     calls = []
@@ -1704,15 +1747,17 @@ async def run_async_regressions(m):
         m: Imported plugin module.
     """
     settle, pause = m.THINK_SETTLE_SECONDS, m.THINK_REPLY_PAUSE
-    group_quiet = m.GROUP_DECISION_QUIET
+    group_quiet, group_window = m.GROUP_DECISION_QUIET, m.GROUP_DECISION_WINDOW
     m.THINK_SETTLE_SECONDS = 0.001
     m.THINK_REPLY_PAUSE = 0.001
     m.GROUP_DECISION_QUIET = 0.02
+    m.GROUP_DECISION_WINDOW = 0.15
     try:
         await test_quality_review_and_group_decision(m)
         await test_group_interjection(m)
         await test_group_decision_batches_before_and_during_judgment(m)
         await test_explicit_wake_adopts_group_batch(m)
+        await test_group_decision_reopens_quiet_verdict_and_recognizes_direct_turns(m)
         await test_group_context_and_reply_guidance(m)
         await test_group_broadcast_followup_and_name_call(m)
         await test_followup_during_quality_review(m)
@@ -1736,6 +1781,7 @@ async def run_async_regressions(m):
         m.THINK_SETTLE_SECONDS = settle
         m.THINK_REPLY_PAUSE = pause
         m.GROUP_DECISION_QUIET = group_quiet
+        m.GROUP_DECISION_WINDOW = group_window
 
 
 async def test_peer_event_and_request_interop(m):
