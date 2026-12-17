@@ -95,6 +95,8 @@ GROUP_CONTEXT_CHARS = 280
 GROUP_BOT_CONTEXT_CHARS = 600
 GROUP_DECISION_QUIET = 3.0
 GROUP_DECISION_WINDOW = 8.0
+GROUP_DECISION_TIMEOUT = 4.0
+GROUP_CHAT_DECISION_TIMEOUT = 12.0
 GROUP_ALIAS_CALL = "san_si_er_xing.group_alias_call"
 GROUP_FOLLOWUP = re.compile(r"^你(?:说|觉得)[，,\s]*(?:为啥|为什么|怎么|是不是|哪里|哪儿|能不能|是否)(.+)")
 GROUP_DIRECT_REQUEST = re.compile(r"^你(?:看|听)(?:看|听)?(?:一下)?[，,\s]*[^，。！？!?]{2,}")
@@ -1190,11 +1192,18 @@ class SanSiErXingPlugin(Star):
                 self._group_ready.pop(key, None)
         return window
 
+    def _group_decision_enabled(self, event: AstrMessageEvent) -> bool:
+        mode = event.get_extra("w1_group_reply_mode")
+        if mode is not None:
+            return mode == "decision"
+        return bool(
+            self.config.get("group_decision_enabled", False)
+            or str(self.config.get("group_decision_provider_id") or "").strip()
+        )
+
     @filter.after_message_sent()
     async def remember_group_reply(self, event: AstrMessageEvent) -> None:
-        if event.is_private_chat() or not self.config.get("group_decision_provider_id"):
-            return
-        if event.get_extra("w1_group_reply_mode") not in (None, "decision"):
+        if event.is_private_chat() or not self._group_decision_enabled(event):
             return
         result = event.get_result()
         text = result.get_plain_text().strip() if result is not None else ""
@@ -1230,7 +1239,7 @@ class SanSiErXingPlugin(Star):
     async def decide_group_reply(self, event: AstrMessageEvent) -> None:
         """Reply when addressed and occasionally join a suitable group topic."""
         mode = event.get_extra("w1_group_reply_mode")
-        if mode not in (None, "decision"):
+        if not self._group_decision_enabled(event):
             return
 
         def report(status: str) -> None:
@@ -1239,9 +1248,6 @@ class SanSiErXingPlugin(Star):
 
         provider_id = str(self.config.get("group_decision_provider_id", "") or "").strip()
         if event.is_private_chat() or event.get_sender_id() == event.get_self_id():
-            return
-        if not provider_id:
-            report("未调用：未选择决策模型")
             return
         if not self._debounce_enabled(event):
             report("未调用：当前会话、消息或插件状态不参与决策")
@@ -1378,7 +1384,7 @@ class SanSiErXingPlugin(Star):
             current = messages[-1]
             choice = None
             try:
-                async with asyncio.timeout(4), self._decision_gate:
+                async with asyncio.timeout(GROUP_DECISION_TIMEOUT + GROUP_CHAT_DECISION_TIMEOUT), self._decision_gate:
                     recent = await self._recent_group_messages(event, max(messages, key=lambda message: message.timestamp), messages)
                     nearby = [entry.as_context() for entry in recent]
                     last = recent[-1] if recent else None
@@ -1394,24 +1400,17 @@ class SanSiErXingPlugin(Star):
                         choice = "reply"
                         report("本地判断：群友在向机器人询问或提议修改能力")
                     else:
-                        decision = getattr(self.context, "decision", None)
-                        if decision is None:
-                            report("未调用：决策服务未加载")
-                            return
                         report(f"调用模型：第 {attempt + 1} 次判断，共 {len(messages)} 条连发")
-                        answer = await decision.choose(
-                            question=question,
-                            criteria=criteria,
-                            state={
-                                "bot_id": str(event.get_self_id()),
-                                "bot_aliases": aliases,
-                                "recent_group_messages": nearby,
-                                "current_messages": [entry.as_context() for entry in messages[-GROUP_CONTEXT_MESSAGES:]],
-                                "current_message": current.as_context(),
-                            },
-                            provider_id=provider_id,
+                        state = {
+                            "bot_id": str(event.get_self_id()),
+                            "bot_aliases": aliases,
+                            "recent_group_messages": nearby,
+                            "current_messages": [entry.as_context() for entry in messages[-GROUP_CONTEXT_MESSAGES:]],
+                            "current_message": current.as_context(),
+                        }
+                        choice = await self._choose_group_reply(
+                            event, batch, provider_id, question, criteria, state
                         )
-                        choice = answer.choice
             except Exception as error:
                 logger.warning(f"[三思而行] 群聊决策不可用（{type(error).__name__}）")
             if batch.done.is_set():
@@ -1466,6 +1465,34 @@ class SanSiErXingPlugin(Star):
         event.set_extra(GROUP_REPLY_DECISION, (choice, nearby))
         event.is_wake = True
         event.is_at_or_wake_command = True
+
+    async def _choose_group_reply(self, event, batch, provider_id, question, criteria, state) -> str | None:
+        decision = getattr(self.context, "decision", None) if provider_id else None
+        if decision is not None:
+            try:
+                async with asyncio.timeout(GROUP_DECISION_TIMEOUT):
+                    answer = await decision.choose(
+                        question=question, criteria=criteria, state=state, provider_id=provider_id
+                    )
+                if answer.choice in criteria:
+                    return answer.choice
+                raise ValueError("Unrecognized group decision")
+            except Exception as error:
+                logger.warning("[三思而行] 群聊专用决策模型不可用，使用当前会话模型 (%s)", type(error).__name__)
+
+        if batch.done.is_set() or self._closing:
+            return None
+        options = "\n".join(f"{key}: {description}" for key, description in criteria.items())
+        async with asyncio.timeout(GROUP_CHAT_DECISION_TIMEOUT):
+            provider = await self.context.get_using_provider_async(umo=event.unified_msg_origin)
+            if provider is None:
+                return None
+            response = await provider.text_chat(
+                system_prompt=f"{question}\n\n判断选项\n{options}\n\n只输出一个选项的英文标识。",
+                prompt=json.dumps(state, ensure_ascii=False),
+            )
+        choice = (response.completion_text or "").strip().lower()
+        return choice if choice in criteria else None
 
     async def _style_context(self, event: AstrMessageEvent) -> str:
         """Resolve the voice the thought passes should write in.
