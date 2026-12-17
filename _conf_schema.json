@@ -142,9 +142,15 @@
         "type": "string",
         "default": ""
     },
+    "group_decision_enabled": {
+        "description": "在其他适配器启用群聊接话判断",
+        "hint": "在没有群聊触发模式的适配器上开启接话判断。已选专用决策模型的旧配置也会启用接话。WeChat Native 由自己的群聊触发模式控制。",
+        "type": "bool",
+        "default": false
+    },
     "group_decision_provider_id": {
         "description": "群聊接话决策模型",
-        "hint": "合并同一位群友的连发，结合最近群聊和机器人名字判断是否应答、插话或保持安静。首次判断期间或暂缓接话期间收到补发时最多重判一次。留空关闭群聊决策。",
+        "hint": "群聊接话启用后，合并同一位群友的连发，结合最近群聊判断是否应答、插话或保持安静。留空或所选模型不可用时，由当前会话的主对话模型判断。",
         "type": "string",
         "_special": "select_provider_decision",
         "default": ""

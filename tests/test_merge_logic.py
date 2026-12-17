@@ -387,6 +387,52 @@ async def test_quality_review_and_group_decision(m):
     print("bounded parallel review and group decision routing OK")
 
 
+async def test_group_reply_falls_back_to_current_chat(m):
+    from unittest.mock import AsyncMock
+
+    for settings, mode, verdict, should_wake in (
+        ({}, "decision", "reply", True),
+        ({"group_decision_provider_id": "disabled-judge"}, "decision", "skip", False),
+        ({"group_decision_provider_id": "disabled-judge"}, None, "reply", True),
+        ({"group_decision_enabled": True}, None, "reply", True),
+        ({"group_decision_enabled": True}, "mention", "reply", False),
+        ({}, None, "reply", False),
+        ({}, "decision", "reply or skip", False),
+    ):
+        provider = FakeProvider()
+        provider.text_chat = AsyncMock(return_value=types.SimpleNamespace(completion_text=verdict))
+        context = FakeContext(provider)
+        context.get_using_provider_async = AsyncMock(return_value=provider)
+        context.decision = types.SimpleNamespace(choose=AsyncMock(side_effect=RuntimeError("disabled")))
+        plugin = m.SanSiErXingPlugin(context, {**settings, "group_interjection_percent": 0})
+        event = FakeEvent(wake=False, text="晚上带什么？")
+        event.set_extra("w1_group_reply_mode", mode)
+        await plugin.bypass_group_probability(event)
+        await plugin.restore_group_wake(event)
+        await plugin.decide_group_reply(event)
+
+        assert event.is_at_or_wake_command is should_wake
+        if mode == "mention" or (mode is None and not settings):
+            provider.text_chat.assert_not_awaited()
+            continue
+        context.get_using_provider_async.assert_awaited_once_with(umo=event.unified_msg_origin)
+        provider.text_chat.assert_awaited_once()
+        request = provider.text_chat.await_args.kwargs
+        assert json.loads(request["prompt"])["current_message"]["text"] == "晚上带什么？"
+        assert "interject" not in request["system_prompt"]
+        if settings.get("group_decision_provider_id"):
+            context.decision.choose.assert_awaited_once()
+        else:
+            context.decision.choose.assert_not_awaited()
+        if should_wake:
+            assert not event.call_llm
+            assert event.get_extra(m.GROUP_REPLY_DECISION)[0] == "reply"
+            bot_result = types.SimpleNamespace(get_plain_text=lambda: "带一把伞。")
+            event.get_result = lambda: bot_result
+            await plugin.remember_group_reply(event)
+            assert plugin._group_dialogue[plugin._group_key(event)][-1].text == "带一把伞。"
+
+
 async def test_group_interjection(m):
     from unittest.mock import patch
 
@@ -1754,6 +1800,7 @@ async def run_async_regressions(m):
     m.GROUP_DECISION_WINDOW = 0.15
     try:
         await test_quality_review_and_group_decision(m)
+        await test_group_reply_falls_back_to_current_chat(m)
         await test_group_interjection(m)
         await test_group_decision_batches_before_and_during_judgment(m)
         await test_explicit_wake_adopts_group_batch(m)
